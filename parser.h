@@ -11,7 +11,12 @@
 // 数组最大长度
 #define PARSER_MAX_DATA 32u
 // 解析器返回的事件类型
-typedef enum { EV_NONE = 0, EV_FRAME, EV_ERR_LEN, EV_ERR_CRC } parser_event_t;
+typedef enum {
+  EV_NONE = 0, // 无事件
+  EV_FRAME,    // 一个完整帧
+  EV_ERR_LEN,  // 帧长度字段非法
+  EV_ERR_CRC   // 帧CRC校验失败
+} parser_event_t;
 
 // 帧结构体，用于存放一帧有效业务数据
 typedef struct {

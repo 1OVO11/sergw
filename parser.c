@@ -1,6 +1,13 @@
 #include "parser.h"
 
-enum { ST_HEAD = 0, ST_LEN, ST_SEQ, ST_TYPE, ST_DATA, ST_CRC };
+enum {
+  ST_HEAD = 0, // 等待帧头
+  ST_LEN,      // 读取长度
+  ST_SEQ,      // 读取序号
+  ST_TYPE,     // 读取类型
+  ST_DATA,     // 接受数据
+  ST_CRC       // 接收检验字节
+};
 
 void parser_init(parser_t *p) {
   p->state = ST_HEAD;

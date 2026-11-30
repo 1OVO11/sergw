@@ -11,6 +11,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "engine.h"
 #include "parser.h"
 #include "serial.h"
 
@@ -46,7 +47,8 @@ static void handle_event(parser_t *p, parser_event_t ev) {
   }
 }
 
-static volatile sig_atomic_t g_stop = 0;
+/* g_stop 现在定义在 engine.c，engine.h 里已 extern。
+ * 这里绝不能再写一遍定义，否则链接期 multiple definition。 */
 
 static void on_signal(int signo) {
   (void)signo;
@@ -86,6 +88,20 @@ static ssize_t file_read(void *ctx, uint8_t *buf, size_t len) {
 
 static ssize_t serial_source_read(void *ctx, uint8_t *buf, size_t len) {
   return serial_read((serial_t *)ctx, buf, len);
+}
+
+/* ---------------- M3：交给双线程引擎的两个回调 ---------------- */
+
+/* 采集线程里调用：只负责读，不做任何加工 */
+static ssize_t engine_read_cb(void *ud, uint8_t *buf, size_t len) {
+  return serial_read((serial_t *)ud, buf, len);
+}
+
+/* 解析线程里调用：逐字节喂给解析器。
+ * 这里慢一点不影响采集 —— 环里有 3.6 秒缓冲 */
+static void engine_byte_cb(void *ud, uint8_t b) {
+  parser_t *p = (parser_t *)ud;
+  handle_event(p, parser_feed(p, b));
 }
 
 static void usage(const char *prog) {
@@ -129,6 +145,12 @@ int main(int argc, char *argv[]) {
   int incomplete;
   unsigned long io_bytes = 0, io_reads = 0, io_timeouts = 0, io_errors = 0,
                 io_eintr = 0;
+
+  /* M3：串口模式下的引擎统计 */
+  engine_stats_t est;
+  int have_engine_stats = 0;
+
+  memset(&est, 0, sizeof(est));
 
   /* ---- 参数 ---- */
   for (k = 1; k < argc; k++) {
@@ -184,39 +206,71 @@ int main(int argc, char *argv[]) {
   /* ---- 主循环 ---- */
   parser_init(&p);
 
-  while (!g_stop) {
-    n = src.fn(src.ctx, buf, sizeof(buf));
-    io_reads++;
+  if (dev_path != NULL) {
+    /* ============ M3：串口走双线程引擎 ============ */
+    engine_io_t io;
 
-    if (n < 0) {
-      if (errno == EINTR) {
-        io_eintr++;
-        continue; /* 被信号打断，回去看 g_stop */
-      }
-      fprintf(stderr, "sergw: %s: read: %s\n",
-              dev_path ? dev_path : (file_path ? file_path : "<stdin>"),
-              strerror(errno));
-      exit_code = 1;
-      io_errors++;
-      break;
+    io.read = engine_read_cb;
+    io.read_ud = &ser;
+    io.on_byte = engine_byte_cb;
+    io.byte_ud = &p;
+
+    /* 阻塞到两个线程都退出才返回，返回时环已经排空 */
+    if (engine_run(&io, &est) != 0) {
+      fprintf(stderr, "sergw: 线程启动失败\n");
+      serial_close(&ser);
+      return 1;
     }
 
-    if (n == 0) {
-      if (src.zero_means_eof) {
-        break; /* 文件读完，正常结束 */
-      }
-      io_timeouts++;
-      continue; /* 串口超时，继续等 */
+    have_engine_stats = 1;
+
+    /* 把引擎统计并回原有的输出变量，保持和 M2 的输出格式一致 */
+    io_bytes = (unsigned long)est.bytes_read;
+    io_reads = (unsigned long)est.io_reads;
+    io_timeouts = (unsigned long)est.io_timeouts;
+    io_eintr = (unsigned long)est.io_eintr;
+    io_errors = (unsigned long)est.io_errors;
+
+    if (io_errors > 0) {
+      exit_code = 1; /* 保持 M2 行为：读错误 → 退出码 1 */
     }
-    io_bytes += (unsigned long)n;
-    for (i = 0; i < (size_t)n; i++) {
-      handle_event(&p, parser_feed(&p, buf[i]));
+  } else {
+    /* ============ 文件/stdin：保持 M2 原样，一行不改 ============ */
+    while (!g_stop) {
+      n = src.fn(src.ctx, buf, sizeof(buf));
+      io_reads++;
+
+      if (n < 0) {
+        if (errno == EINTR) {
+          io_eintr++;
+          continue; /* 被信号打断，回去看 g_stop */
+        }
+        fprintf(stderr, "sergw: %s: read: %s\n",
+                (file_path ? file_path : "<stdin>"), strerror(errno));
+        exit_code = 1;
+        io_errors++;
+        break;
+      }
+
+      if (n == 0) {
+        if (src.zero_means_eof) {
+          break; /* 文件读完，正常结束 */
+        }
+        io_timeouts++;
+        continue; /* 串口超时，继续等 */
+      }
+      io_bytes += (unsigned long)n;
+      for (i = 0; i < (size_t)n; i++) {
+        handle_event(&p, parser_feed(&p, buf[i]));
+      }
     }
   }
 
   /* ---- 收尾 ---- */
+  /* 必须在 engine_run 返回之后：此时所有字节都已 feed 过 */
   incomplete = parser_finish(&p);
-  if (incomplete) {
+  if (incomplete && dev_path == NULL) {
+    /* 串口没有 EOF 概念，中途被 Ctrl+C 打断的半包不算错误 */
     printf("[error] incomplete frame at EOF\n");
   }
 
@@ -228,6 +282,14 @@ int main(int argc, char *argv[]) {
     printf("io: bytes=%lu  reads=%lu  timeouts=%lu  eintr=%lu  errors=%lu\n",
            io_bytes, io_reads, io_timeouts, io_eintr, io_errors);
   }
+  if (have_engine_stats) {
+    printf("engine: buffered=%lu  dropped=%lu  full_events=%lu  "
+           "peak=%lu  consumed=%lu\n",
+           (unsigned long)est.bytes_buffered, (unsigned long)est.bytes_dropped,
+           (unsigned long)est.full_events, (unsigned long)est.ring_peak,
+           (unsigned long)est.bytes_consumed);
+  }
+
   if (dev_path != NULL) {
     serial_close(&ser);
   } else if (fd >= 0 && fd != STDIN_FILENO) {
