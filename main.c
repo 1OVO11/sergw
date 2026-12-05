@@ -12,8 +12,62 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "mqtt_client.h"
 #include "parser.h"
 #include "serial.h"
+
+/* ---------------- M4：上报状态 ---------------- */
+
+/* 为什么用文件作用域而不是塞进 parser_t：
+ * handle_event() 是在解析线程里被调用的，它只拿到 parser_t*，
+ * 再往上传一个 MQTT 上下文需要改 engine 的回调签名。
+ * M4 阶段先这样 —— M5 会把上报改成"入队"，那时统一重构。 */
+static mqtt_client_t g_mqtt;
+static const char *g_topic = NULL;
+static int g_mqtt_on = 0;
+static unsigned long g_pub_ok = 0;
+static unsigned long g_pub_fail = 0;
+
+/* 把一帧转成 compact JSON。
+ * 为什么用 JSON 而不是原始字节：订阅端能直接看懂，
+ * 也顺便演示"网关做协议转换"这件事。 */
+static void publish_frame(const frame_t *f) {
+  char payload[128];
+  int n;
+
+  if (f->type == 0x01u && f->len == 4u) {
+    unsigned t = ((unsigned)f->data[0] << 8) | f->data[1];
+    unsigned h = ((unsigned)f->data[2] << 8) | f->data[3];
+    n = snprintf(payload, sizeof payload,
+                 "{\"seq\":%u,\"type\":1,\"temp\":%u.%u,\"humi\":%u.%u}",
+                 (unsigned)f->seq, t / 10u, t % 10u, h / 10u, h % 10u);
+  } else if (f->type == 0x02u) {
+    n = snprintf(payload, sizeof payload, "{\"seq\":%u,\"type\":2,\"hb\":1}",
+                 (unsigned)f->seq);
+  } else {
+    n = snprintf(payload, sizeof payload, "{\"seq\":%u,\"type\":%u,\"len\":%u}",
+                 (unsigned)f->seq, (unsigned)f->type, (unsigned)f->len);
+  }
+
+  if (n <= 0 || (size_t)n >= sizeof payload) {
+    g_pub_fail++;
+    return;
+  }
+
+  /* QoS0：不阻塞等确认。
+   * 为什么端到端用 QoS0 而不是 QoS1：
+   * 这个回调跑在解析线程里，QoS1 会阻塞等 PUBACK（最长 timeout_ms），
+   * 1kHz 数据下解析线程会被拖死。QoS1 的重传/队列留给 M5。 */
+  if (mqtt_client_publish(&g_mqtt, g_topic, (const uint8_t *)payload, (size_t)n,
+                          0, 1000) != 0) {
+    g_pub_fail++;
+    if (g_pub_fail == 1) { /* 只报第一次，避免刷屏 */
+      fprintf(stderr, "sergw: publish: %s\n", strerror(errno));
+    }
+    return;
+  }
+  g_pub_ok++;
+}
 
 static void print_frame(const frame_t *f) {
   printf("[frame] seq=%u  type=0x%02X", (unsigned)f->seq, (unsigned)f->type);
@@ -34,6 +88,9 @@ static void handle_event(parser_t *p, parser_event_t ev) {
   switch (ev) {
   case EV_FRAME:
     print_frame(&p->frame);
+    if (g_mqtt_on) {
+      publish_frame(&p->frame);
+    }
     break;
   case EV_ERR_LEN:
     printf("[error] invalid len %u\n", (unsigned)p->bad_len);
@@ -107,11 +164,14 @@ static void engine_byte_cb(void *ud, uint8_t b) {
 static void usage(const char *prog) {
   fprintf(stderr,
           "用法:\n"
-          "  %s -d <设备> [-b <波特率>]   从串口读\n"
-          "  %s -f <文件>                 从文件读\n"
-          "  %s                           从 stdin 读\n"
-          "  默认波特率: 115200\n",
-          prog, prog, prog);
+          "  %s -d <设备> [-b <波特率>] [-m tcp://host:port -t <topic>]\n"
+          "  %s -f <文件> [-m tcp://host:port -t <topic>]\n"
+          "  %s [-m tcp://host:port -t <topic>]\n"
+          "  默认波特率: 115200\n"
+          "\n"
+          "示例:\n"
+          "  %s -f test.bin -m tcp://localhost:1883 -t gw/dev01/data\n",
+          prog, prog, prog, prog);
 }
 
 static int parse_int(const char *s, int *out) {
@@ -127,9 +187,37 @@ static int parse_int(const char *s, int *out) {
   return 0;
 }
 
+/* 解析 "tcp://host:port" 或 "host:port" */
+static int parse_broker_url(const char *url, char *host, size_t hostsz,
+                            int *port) {
+  const char *p = url;
+  const char *colon;
+  size_t hlen;
+
+  if (strncmp(p, "tcp://", 6) == 0) {
+    p += 6;
+  }
+
+  colon = strrchr(p, ':');
+  if (colon == NULL || colon == p) {
+    return -1;
+  }
+
+  hlen = (size_t)(colon - p);
+  if (hlen >= hostsz) {
+    return -1;
+  }
+  memcpy(host, p, hlen);
+  host[hlen] = '\0';
+
+  return parse_int(colon + 1, port);
+}
+
 int main(int argc, char *argv[]) {
   const char *file_path = NULL;
   const char *dev_path = NULL;
+  const char *mqtt_url = NULL;
+  const char *topic = NULL;
   int baud = 115200;
 
   int fd = -1;
@@ -163,6 +251,10 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "错误: 非法波特率 '%s'\n", argv[k]);
         return 1;
       }
+    } else if (strcmp(argv[k], "-m") == 0 && k + 1 < argc) {
+      mqtt_url = argv[++k];
+    } else if (strcmp(argv[k], "-t") == 0 && k + 1 < argc) {
+      topic = argv[++k];
     } else {
       usage(argv[0]);
       return 1;
@@ -174,15 +266,46 @@ int main(int argc, char *argv[]) {
     return 1;
   }
 
+  if ((mqtt_url == NULL) != (topic == NULL)) {
+    fprintf(stderr, "错误: -m 和 -t 必须同时给出\n");
+    return 1;
+  }
+
   if (install_signals() != 0) {
     perror("sigaction");
     return 1;
+  }
+
+  /* ---- MQTT 连接（在数据源之前：连不上就别开始采了）---- */
+  if (mqtt_url != NULL) {
+    char host[256];
+    int port = 0;
+
+    if (parse_broker_url(mqtt_url, host, sizeof(host), &port) != 0) {
+      fprintf(stderr, "错误: 非法 broker 地址 '%s'\n", mqtt_url);
+      return 1;
+    }
+
+    if (mqtt_client_connect(&g_mqtt, host, (uint16_t)port, "sergw01", 60u,
+                            3000) != 0) {
+      fprintf(stderr, "sergw: connect %s:%d: %s\n", host, port,
+              strerror(errno));
+      return 1;
+    }
+
+    g_topic = topic;
+    g_mqtt_on = 1;
+    printf("mqtt: connected %s:%d  topic=%s\n", host, port, topic);
+    fflush(stdout);
   }
 
   /* ---- 选择数据源 ---- */
   if (dev_path != NULL) {
     if (serial_open(&ser, dev_path, baud) != 0) {
       fprintf(stderr, "sergw: %s: %s\n", dev_path, strerror(errno));
+      if (g_mqtt_on) {
+        mqtt_client_close(&g_mqtt);
+      }
       return 1;
     }
     src.fn = serial_source_read;
@@ -193,6 +316,9 @@ int main(int argc, char *argv[]) {
       fd = open(file_path, O_RDONLY);
       if (fd < 0) {
         fprintf(stderr, "sergw: %s: %s\n", file_path, strerror(errno));
+        if (g_mqtt_on) {
+          mqtt_client_close(&g_mqtt);
+        }
         return 1;
       }
     } else {
@@ -219,6 +345,9 @@ int main(int argc, char *argv[]) {
     if (engine_run(&io, &est) != 0) {
       fprintf(stderr, "sergw: 线程启动失败\n");
       serial_close(&ser);
+      if (g_mqtt_on) {
+        mqtt_client_close(&g_mqtt);
+      }
       return 1;
     }
 
@@ -288,6 +417,16 @@ int main(int argc, char *argv[]) {
            (unsigned long)est.bytes_buffered, (unsigned long)est.bytes_dropped,
            (unsigned long)est.full_events, (unsigned long)est.ring_peak,
            (unsigned long)est.bytes_consumed);
+  }
+
+  /* M4：上报统计 + 关闭连接（先发 DISCONNECT 再 close） */
+  if (g_mqtt_on) {
+    printf("mqtt: published=%lu  failed=%lu\n", g_pub_ok, g_pub_fail);
+    if (g_pub_fail > 0) {
+      exit_code = 1;
+    }
+    mqtt_client_close(&g_mqtt);
+    g_mqtt_on = 0;
   }
 
   if (dev_path != NULL) {
