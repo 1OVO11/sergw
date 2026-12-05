@@ -1,0 +1,5 @@
+=== model: select ===
+frames=29471  crc_err=0  invalid_len=0
+bytes=265250  syscalls=16753
+wall_ms=30000  cpu_ms=79  cpu_pct=0.27
+jitter_p50_us=1000  jitter_p99_us=3354

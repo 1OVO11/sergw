@@ -1,0 +1,5 @@
+=== model: thread ===
+frames=29466  crc_err=2  invalid_len=1
+bytes=265263  syscalls=8403
+wall_ms=30001  cpu_ms=195  cpu_pct=0.65
+jitter_p50_us=1000  jitter_p99_us=3268

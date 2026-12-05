@@ -1,0 +1,5 @@
+=== model: epoll ===
+frames=29465  crc_err=1  invalid_len=1
+bytes=265206  syscalls=16803
+wall_ms=30000  cpu_ms=76  cpu_pct=0.26
+jitter_p50_us=1000  jitter_p99_us=3279
