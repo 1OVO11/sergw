@@ -6,19 +6,14 @@ sergw
 sergw_rel
 sergw_stripped
 
-# ---- 测试二进制 ----
-test_units
-test_ringbuf
-test_ringbuf_tsan
-test_engine
-test_mqtt
-test_connect
-test_publish
+# ---- 测试二进制（保留 test_*.c 源码）----
+test_*
+!test_*.c
 
 # ---- 基准测试二进制 ----
-model_thread
-model_select
-model_epoll
+model_*
+!model_*.c
+!bench/
 
 # ---- 生成的数据 ----
 test.bin
